@@ -158,18 +158,16 @@ Excluding that class, FT reaches 47.2\% on Africa vs.\ 62.4\% on the other regio
 
 \paragraph{Limitations.}
 (i) \emph{No compute fallbacks were needed.} We trained on the full train split for 5 epochs with 3 seeds and the full $\alpha$ grid on one RTX 5070 Laptop GPU (8\,GB).
-(ii) FT and LP-FT use \emph{one fixed recipe} (lr, epochs, weight decay set a priori, not swept).
-Only the LP weight decay and $\alpha$ were selected, both on ID val.
-The published CLIP ViT-B/16 numbers in FLYP~\cite{goyal2023flyp} come from tuned recipes.
+(ii) The learning rate was picked per method on seed 0 using ID val, with the same grids as the DINOv2 half (FT $\{1,3,10\}{\times}10^{-5}$; LP-FT $\{0.3,1,3,10\}{\times}10^{-5}$, extended because $3{\times}10^{-5}$ sat on the edge). $3{\times}10^{-5}$ won for every method (\texttt{lr\_grid\_seed0.csv}); epochs, weight decay and augmentation are fixed.
+The published CLIP ViT-B/16 numbers in FLYP~\cite{goyal2023flyp} come from more broadly tuned recipes.
 Our zero-shot, LP and FT ID numbers match them within 1 point, and worst-region within 0.7 points for zero-shot and LP.
 Our FT worst-region is 1.7 points lower (37.5 vs.\ 39.2).
 Our LP-FT is 1.7 points lower ID and 3.8 points lower worst-region (36.6 vs.\ 40.4), beyond our seed std.
-We consider under-tuning of the LP-FT fine-tuning stage the most likely cause but have not verified it.
-Our LP-FT-vs-FT comparison should therefore be read as ``under a shared, untuned recipe''.
+The learning rate does not explain this: no value in our grid reaches FLYP's LP-FT numbers. The other recipe differences are untested.
 We ruled out one alternative: the LP head is not unusually large (mean row norm 89.6 vs.\ 100 for the zero-shot head).
 (iii) Three seeds give small std for average accuracy (0.1--0.3), but worst-region std is about 1 point.
 Differences in worst-region below about 2 points between FT, LP-FT and WiSE-FT are within noise.
 (iv) Bootstrap CIs are computed for seed 0 only and capture test-set sampling, not training randomness.
 (v) The $\alpha$ grid is coarse (0.1--0.2 spacing); the ID-val optimum for the zero-shot start may lie between 0.8 and 1.
 (vi) Per-class Africa numbers often rest on 10--25 images.
-(vii) The random-head FT variant has one seed. Its loss stays near chance for most of epoch 1 (random head on unit-norm features at lr $3{\times}10^{-5}$), and it ends 1.8 points ID and 2.1 points OOD below FT with the zero-shot head. This shows the value of a text-derived head init, but it is a single run.
+(vii) FT from a random head (3 seeds) ends 1.7 points ID, 2.5 points OOD and 2.4 points worst-region below FT with the zero-shot head (65.8$\pm$0.2 / 57.1$\pm$0.5 / 35.1$\pm$1.1), which shows the value of a text-derived head init.

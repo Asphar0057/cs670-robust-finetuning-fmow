@@ -36,6 +36,7 @@ def seed_runs(fam, alpha=None):
     if fam in ("zeroshot", "linprobe"): return [fam]
     if fam == "ft_zs": return [f"ft_zs_s{s}" for s in SEEDS]
     if fam == "lpft": return [f"lpft_s{s}" for s in SEEDS]
+    if fam == "ft_rand": return [f"ft_rand_s{s}" for s in SEEDS if f"ft_rand_s{s}" in runs]
     return [f"{fam}_s{s}_a{alpha:.2f}" for s in SEEDS]
 
 def stats(rs, fn):
@@ -58,7 +59,7 @@ for fam in ["wise_zs", "wise_lp"]:
     entries += [(fam, pick[fam]["id_val"], "ID val"), (fam, pick[fam]["ood_val"], "OOD val")]
 if "ft_rand_s0" in runs: entries.append(("ft_rand", None, ""))
 for fam, al, crit in entries:
-    rs = ["ft_rand_s0"] if fam == "ft_rand" else seed_runs(fam, al)
+    rs = seed_runs(fam, al)
     r0 = rs[0]
     c0 = corr(r0, "test")
     (lo, hi), (wlo, whi) = C.bootstrap_ci(c0, meta["test"]["region"], RN, n=1000, seed=0)
@@ -228,3 +229,21 @@ json.dump({"alpha_pick": pick, "seeds": SEEDS, "alphas": ALPHAS, "africa": diag}
 pd.set_option("display.width", 250); pd.set_option("display.max_columns", 40)
 print(main.round(2).to_string()); print(sur.round(1).to_string()); print(cls.head(12).round(1).to_string()); print(cf.to_string())
 print(json.dumps({"alpha_pick": pick, "africa": diag}, indent=1))
+
+
+# ---------- lr grid (seed 0, chosen on ID val; matches the DINOv2 protocol)
+import re as _re
+g = []
+for r in runs:
+    m = _re.fullmatch(r"(ft_zs|lpft|ft_rand)(?:_lr([0-9e.-]+))?_s0", r)
+    if m:
+        g.append({"method": m.group(1), "lr": float(m.group(2) or 3e-5),
+                  "id_val": 100 * corr(r, "id_val").mean(), "id_test": 100 * corr(r, "id_test").mean(),
+                  "ood_test": 100 * corr(r, "test").mean(),
+                  "ood_worst_region": 100 * C.worst_region(corr(r, "test"), meta["test"]["region"], RN)[0]})
+if g:
+    import pandas as _pd
+    gd = _pd.DataFrame(g).sort_values(["method", "lr"])
+    gd["chosen"] = gd.groupby("method")["id_val"].transform("max") == gd["id_val"]
+    gd.to_csv(os.path.join(a.report, "lr_grid_seed0.csv"), index=False)
+    print(gd.round(2).to_string(index=False))
