@@ -1,0 +1,10 @@
+# environment / data / large artifacts
+.venv/
+data/
+out/cache/
+out/ckpt/
+__pycache__/
+*.pyc
+*.zip
+*.pt
+submission_*.pdf
