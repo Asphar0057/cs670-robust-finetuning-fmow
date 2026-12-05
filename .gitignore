@@ -8,3 +8,5 @@ __pycache__/
 *.zip
 *.pt
 submission_*.pdf
+out/outputs/
+dinov2-results.html

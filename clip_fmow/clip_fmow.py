@@ -12,6 +12,7 @@ Stages (run in this order, see README.md):
   ft        end-to-end FT.  --init zeroshot (standard CLIP FT), lp (= LP-FT), random
   wise      weight-space interpolation sweep between start point and FT endpoint
   analyze   tables, CIs, figures, results.md
+  export    per-run parquet (idx, split, y, pred, logits) in the DINOv2 pipeline's format
 
 Every stage writes per-example predictions to  <out>/preds/<run>.npz  so all
 numbers in the report can be recomputed offline.
@@ -365,12 +366,12 @@ def stage_ft(a):
     head = nn.Linear(512, 62).to(dev)
     if a.init == "zeroshot":
         head.load_state_dict(torch.load(os.path.join(a.out, "head_zeroshot.pt")))
-        name = f"ft_zs_s{a.seed}"
+        name = f"ft_zs{a.suffix}_s{a.seed}"
     elif a.init == "lp":
         head.load_state_dict(torch.load(os.path.join(a.out, "head_lp.pt")))
-        name = f"lpft_s{a.seed}"
+        name = f"lpft{a.suffix}_s{a.seed}"
     else:
-        name = f"ft_rand_s{a.seed}"
+        name = f"ft_rand{a.suffix}_s{a.seed}"
     clf = Clf(model.visual, head)
 
     ds = load_wilds(a.data, False)
@@ -427,10 +428,10 @@ def stage_wise(a):
     data = load_data(a.out)
     v0 = {k: v.clone() for k, v in model.visual.state_dict().items()}
     if a.init == "zeroshot":
-        h0 = torch.load(os.path.join(a.out, "head_zeroshot.pt")); ftn, tag = f"ft_zs_s{a.seed}", f"wise_zs_s{a.seed}"
+        h0 = torch.load(os.path.join(a.out, "head_zeroshot.pt")); ftn, tag = f"ft_zs{a.suffix}_s{a.seed}", f"wise_zs{a.suffix}_s{a.seed}"
         start = "zeroshot"
     else:
-        h0 = torch.load(os.path.join(a.out, "head_lp.pt")); ftn, tag = f"lpft_s{a.seed}", f"wise_lp_s{a.seed}"
+        h0 = torch.load(os.path.join(a.out, "head_lp.pt")); ftn, tag = f"lpft{a.suffix}_s{a.seed}", f"wise_lp{a.suffix}_s{a.seed}"
         start = "linprobe"
     ck = torch.load(os.path.join(a.out, "ckpt", ftn + ".pt"), map_location=dev)
     head = nn.Linear(512, 62).to(dev)
@@ -496,6 +497,103 @@ def stage_crosscheck(a):
     df.to_csv(os.path.join(res, "crosscheck_wilds_eval.csv"), index=False)
     print(df.to_string())
     print(f"max |ours - wilds| = {df.abs_diff.max():.2e}  ->  {'OK' if df.abs_diff.max() < 1e-6 else 'MISMATCH'}")
+
+
+# ----------------------------------------------------------------------------
+# stage: export  (shared prediction format with the DINOv2 pipeline)
+#   <export_dir>/<run>/preds_<split>.parquet  with columns
+#   idx (row in rgb_metadata.csv), split, y, pred, logits[62]
+# ----------------------------------------------------------------------------
+@__import__("torch").no_grad()
+def predict_logits(clf, ds, device, bs=256, workers=None):
+    workers = WORKERS if workers is None else workers
+    clf.eval()
+    ctx, _ = amp_ctx(device)
+    out = np.zeros((len(ds), 62), dtype=np.float32)
+    for x, idx in make_loader(ds, bs, workers=workers):
+        with ctx:
+            lg = clf(norm_gpu(x, device))
+        out[idx.numpy()] = lg.float().cpu().numpy()
+    return out
+
+
+def wilds_rows(data_root):
+    """split -> row index in rgb_metadata.csv, in the same order as our caches."""
+    ds = load_wilds(data_root, False)
+    rows = {}
+    for s in SPLITS:
+        sub = ds.get_subset(s)
+        rows[s] = (ds.full_idxs[np.asarray(sub.indices)], ds.y_array[np.asarray(sub.indices)].numpy())
+    return rows
+
+
+def build_clf_for_run(run, out, model, v0, heads, device):
+    """Rebuild the classifier that produced <run> (zeroshot, linprobe, FT/LP-FT ckpt, or WiSE alpha)."""
+    import torch, torch.nn as nn, re
+    head = nn.Linear(512, 62).to(device)
+    clf = Clf(model.visual, head)
+    if run in ("zeroshot", "linprobe"):
+        model.visual.load_state_dict(v0); head.load_state_dict(heads[run]); return clf
+    m = re.fullmatch(r"wise_(zs|lp)(.*)_s(\d+)_a([0-9.]+)", run)
+    if m:
+        kind, suf, seed, al = m.group(1), m.group(2), m.group(3), float(m.group(4))
+        ftn = f"{'ft_zs' if kind == 'zs' else 'lpft'}{suf}_s{seed}"
+        ck = torch.load(os.path.join(out, "ckpt", ftn + ".pt"), map_location=device)
+        h0 = heads["zeroshot" if kind == "zs" else "linprobe"]
+        model.visual.load_state_dict(interpolate_state(v0, ck["visual"], al))
+        head.load_state_dict(interpolate_state(h0, ck["head"], al))
+        return clf
+    ck = torch.load(os.path.join(out, "ckpt", run + ".pt"), map_location=device)
+    model.visual.load_state_dict(ck["visual"]); head.load_state_dict(ck["head"])
+    return clf
+
+
+def stage_export(a):
+    import torch, pyarrow as pa, pyarrow.parquet as pq
+    dev = get_device()
+    model, _, _ = load_clip(dev)
+    v0 = {k: v.clone() for k, v in model.visual.state_dict().items()}
+    heads = {"zeroshot": torch.load(os.path.join(a.out, "head_zeroshot.pt"), map_location=dev),
+             "linprobe": torch.load(os.path.join(a.out, "head_lp.pt"), map_location=dev)}
+    data = load_data(a.out)
+    rows = wilds_rows(a.data)
+    for s in SPLITS:   # cache order must match WILDS subset order
+        assert (rows[s][1] == data[s].y).all(), f"label mismatch between cache and WILDS for {s}"
+    root = a.export_dir or os.path.join(a.out, "outputs")
+    pdir = os.path.join(a.out, "preds")
+    runs = a.runs or sorted(os.path.basename(f)[:-4] for f in glob.glob(os.path.join(pdir, "*.npz")))
+    runs = sorted(runs, key=lambda r: r.startswith("wise_"))   # sources before WiSE endpoints
+    for run in runs:
+        d = os.path.join(root, run)
+        if all(os.path.exists(os.path.join(d, f"preds_{s}.parquet")) for s in SPLITS):
+            print("exists", run); continue
+        os.makedirs(d, exist_ok=True)
+        m = __import__("re").fullmatch(r"wise_(zs|lp)(.*)_s(\d+)_a(0\.00|1\.00)", run)
+        if m:   # WiSE endpoints are exactly the start / FT runs: copy their files
+            src = ("zeroshot" if m.group(1) == "zs" else "linprobe") if m.group(4) == "0.00" else                   f"{'ft_zs' if m.group(1) == 'zs' else 'lpft'}{m.group(2)}_s{m.group(3)}"
+            if all(os.path.exists(os.path.join(root, src, f"preds_{s}.parquet")) for s in SPLITS):
+                import shutil
+                for s in SPLITS:
+                    shutil.copyfile(os.path.join(root, src, f"preds_{s}.parquet"), os.path.join(d, f"preds_{s}.parquet"))
+                print(f"[export {run}] copied from {src}", flush=True); continue
+        clf = build_clf_for_run(run, a.out, model, v0, heads, dev)
+        ref = np.load(os.path.join(pdir, run + ".npz")) if os.path.exists(os.path.join(pdir, run + ".npz")) else None
+        msg = []
+        for s in SPLITS:
+            lg = predict_logits(clf, data[s], dev)
+            pred = lg.argmax(1)
+            n = len(pred)
+            tbl = pa.table({
+                "idx": pa.array(rows[s][0].astype(np.int64)),
+                "split": pa.array([s] * n),
+                "y": pa.array(data[s].y.astype(np.int64)),
+                "pred": pa.array(pred.astype(np.int64)),
+                "logits": pa.FixedSizeListArray.from_arrays(pa.array(lg.ravel()), 62),
+            })
+            pq.write_table(tbl, os.path.join(d, f"preds_{s}.parquet"))
+            agree = f" agree={float((pred == ref[s]).mean()):.5f}" if ref is not None else ""
+            msg.append(f"{s}={float((pred == data[s].y).mean()):.4f}{agree}")
+        print(f"[export {run}] " + "  ".join(msg), flush=True)
 
 
 # ----------------------------------------------------------------------------
@@ -683,7 +781,7 @@ def stage_analyze(a):
 # ----------------------------------------------------------------------------
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("stage", choices=["prep", "base", "ft", "wise", "analyze", "crosscheck"])
+    p.add_argument("stage", choices=["prep", "base", "ft", "wise", "analyze", "crosscheck", "export"])
     p.add_argument("--data", default="/content/data")
     p.add_argument("--out", default="/content/out")
     p.add_argument("--download", action="store_true")
@@ -695,6 +793,8 @@ def main():
     p.add_argument("--bs", type=int, default=64)
     p.add_argument("--accum", type=int, default=2)
     p.add_argument("--lr", type=float, default=3e-5)
+    p.add_argument("--suffix", default="", help="run-name suffix, e.g. _lr1e-05 for lr-grid runs (ft / wise)")
+    p.add_argument("--export_dir", default=None, help="export: output root (default <out>/outputs)")
     p.add_argument("--wd", type=float, default=0.1)
     p.add_argument("--warmup", type=int, default=300)
     p.add_argument("--alphas", type=float, nargs="+", default=[0, 0.2, 0.4, 0.5, 0.6, 0.8, 1.0])
